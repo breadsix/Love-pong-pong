@@ -70,8 +70,9 @@ input{font:inherit;width:100%;padding:13px;border-radius:14px;border:1px solid v
     <button id="back" class="alt">Back</button>
   </div>
   <p id="err" role="alert"></p>
+  <p style="font-size:12px">Version 4</p>
 </div></div>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 "use strict";
 if(!CanvasRenderingContext2D.prototype.roundRect) CanvasRenderingContext2D.prototype.roundRect=function(x,y,w,h,r){
@@ -80,7 +81,7 @@ if(!CanvasRenderingContext2D.prototype.roundRect) CanvasRenderingContext2D.proto
 // show the real message if anything ever goes wrong, so it can be reported
 addEventListener("error",e=>{ const el=document.getElementById("oops"); el.textContent="Something went wrong: "+(e.message||"unknown")+" (line "+(e.lineno||"?")+")"; el.hidden=false; });
 const $ = id => document.getElementById(id);
-const W = 0.76, L = 1.37, REACH = 0.24, PREFIX = "lovepong-v3-";
+const W = 0.76, L = 1.37, REACH = 0.24, PREFIX = "lovepong-v4-";
 const EMOJI = ["❤️","😘","🥺","😂","🔥","🥰","😍","💋","🌹","🤗","😭","😡","😎","👏","💔"];
 const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
 const lerp = (a,b,u) => a + (b-a)*u;
@@ -286,6 +287,61 @@ function join(code){
     retry();
   });
 }
+
+/* Connection through public relay servers. Both phones only make an ordinary
+   outgoing web connection, so mobile networks and routers don't block it.
+   Two relays are used at once; either one is enough. */
+const RELAYS=["wss://broker.emqx.io:8084/mqtt","wss://broker.hivemq.com:8884/mqtt"];
+if(window.mqtt) window.Peer=class{
+  constructor(id){
+    this.id=id||PREFIX+"g"+Math.random().toString(36).slice(2,10);
+    this.h={}; this.conns={}; this.seen=new Set(); this.n=0; this.destroyed=false; this.disconnected=false; this.ready=false;
+    this.links=RELAYS.map(url=>{
+      const c=mqtt.connect(url,{keepalive:15,reconnectPeriod:2000,connectTimeout:8000});
+      c.on("connect",()=>c.subscribe(this.id,err=>{ if(err||this.destroyed||this.ready) return; this.ready=true; clearTimeout(this.timer); this.emit("open"); }));
+      c.on("message",(topic,buf)=>{ let m; try{m=JSON.parse(buf.toString())}catch(e){return} this.get(m); });
+      c.on("error",()=>{});
+      return c;
+    });
+    this.timer=setTimeout(()=>{ if(!this.ready) this.emit("error",{type:"no internet or relay blocked"}); },10000);
+  }
+  on(e,f){ this.h[e]=f; }
+  emit(e,a){ if(!this.destroyed && this.h[e]) this.h[e](a); }
+  post(to,m){ m.from=this.id; m.i=this.id+":"+(++this.n); const t=JSON.stringify(m); for(const c of this.links) if(c.connected) c.publish(to,t); }
+  get(m){
+    if(this.destroyed || !m || typeof m.from!=="string" || this.seen.has(m.i)) return;   // second relay's copy
+    this.seen.add(m.i); if(this.seen.size>600) this.seen.delete(this.seen.values().next().value);
+    let c=this.conns[m.cid];
+    if(m.k==="conn"){
+      if(!c){ c=this.make(m.from,m.cid); this.emit("connection",c); setTimeout(()=>{ c.open=true; this.post(c.to,{k:"ack",cid:c.cid}); c.emit("open"); },0); }
+      else if(c.open) this.post(c.to,{k:"ack",cid:c.cid});
+    } else if(!c) return;
+    else if(m.k==="ack"){ if(!c.open && !c.closed){ c.open=true; clearTimeout(c.timer); c.emit("open"); } }
+    else if(m.k==="data"){ if(c.open) c.emit("data",m.d); }
+    else if(m.k==="close"){ if(!c.closed){ c.open=false; c.closed=true; c.emit("close"); } }
+  }
+  make(to,cid){
+    const peer=this, c={to,cid,open:false,closed:false,h:{},
+      on(e,f){this.h[e]=f}, emit(e,a){ if(this.h[e]) this.h[e](a); },
+      send(d){ if(this.open) peer.post(to,{k:"data",cid,d}); },
+      close(){ if(this.closed) return; this.closed=true; this.open=false; clearTimeout(this.timer); peer.post(to,{k:"close",cid}); }};
+    return this.conns[cid]=c;
+  }
+  connect(to){
+    const c=this.make(to,"c"+Math.random().toString(36).slice(2,10));
+    const ask=()=>{ if(!c.open && !c.closed) this.post(to,{k:"conn",cid:c.cid}); };
+    ask(); setTimeout(ask,1500);
+    c.timer=setTimeout(()=>{ if(!c.open && !c.closed) this.emit("error",{type:"peer-unavailable"}); },3500);
+    return c;
+  }
+  reconnect(){ for(const c of this.links) if(!c.connected) c.reconnect(); }
+  destroy(){
+    for(const c of Object.values(this.conns)) c.close();
+    this.destroyed=true; clearTimeout(this.timer); setTimeout(()=>this.links.forEach(c=>c.end(true)),300);
+  }
+};
+// coming back from another app: reconnect right away
+document.addEventListener("visibilitychange",()=>{ if(!document.hidden && peer && peer.reconnect) peer.reconnect(); });
 
 /* ---------- screens ---------- */
 function reset(){
